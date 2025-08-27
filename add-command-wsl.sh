@@ -3,7 +3,7 @@
 # Install or remove a `codebase-extractor` command on WSL/Linux.
 # Usage:
 #   ./add-command-wsl.sh            # install (copy mode)
-#   ./add-command-wsl.sh --symlink  # install (symlink to repo file)
+#   ./add-command-wsl.sh --symlink  # launcher points to repo file
 #   ./add-command-wsl.sh --uninstall
 
 set -euo pipefail
@@ -12,52 +12,71 @@ APP_NAME="codebase-extractor"
 PY_SRC="codebase-extractor.py"
 BIN_DIR="${HOME}/.local/bin"
 TARGET="${BIN_DIR}/${APP_NAME}"
+SHARE_DIR="${HOME}/.local/share/${APP_NAME}"
 
 ensure_path_export() {
   local rc="$1"
   local line='export PATH="$HOME/.local/bin:$PATH"'
-  if [ -f "$rc" ]; then
-    if ! grep -qF "$line" "$rc"; then
-      printf '\n# Add per-user bin to PATH for %s\n%s\n' "$APP_NAME" "$line" >> "$rc"
-    fi
+  if [ -f "$rc" ] && ! grep -qF "$line" "$rc"; then
+    printf '\n# Add per-user bin to PATH for %s\n%s\n' "$APP_NAME" "$line" >> "$rc"
   fi
+}
+
+normalize_lf() {
+  # Strip CR from a file if present (no external deps)
+  [ -f "$1" ] && sed -i 's/\r$//' "$1" || true
+}
+
+make_launcher_pointing_to() {
+  local pyfile="$1"  # absolute path to the .py
+  mkdir -p "$BIN_DIR"
+  cat > "$TARGET" <<'LAUNCH'
+#!/usr/bin/env bash
+set -euo pipefail
+
+choose_python() {
+  if command -v python3 >/dev/null 2>&1; then echo "python3"; return; fi
+  if command -v python  >/dev/null 2>&1; then echo "python";  return; fi
+  echo "ERROR: No Python interpreter found (tried python3, python)." >&2
+  echo "Install Python 3 (e.g., sudo apt install python3) and retry." >&2
+  exit 1
+}
+
+PYTHON_BIN="$(choose_python)"
+PYFILE="__PYFILE__"
+exec "${PYTHON_BIN}" "${PYFILE}" "$@"
+LAUNCH
+
+  # Inject absolute path, ensure launcher is LF and executable
+  sed -i "s|__PYFILE__|${pyfile//|/\\|}|g" "$TARGET"
+  normalize_lf "$TARGET"
+  chmod +x "$TARGET"
 }
 
 uninstall() {
-  if [ -e "$TARGET" ]; then
-    rm -f "$TARGET"
-    echo "Removed: $TARGET"
-  else
-    echo "Nothing to remove at $TARGET"
-  fi
-  echo "Done."
+  rm -f "$TARGET"
+  rm -rf "$SHARE_DIR"
+  echo "Removed ${TARGET} and ${SHARE_DIR}"
 }
 
 install_copy() {
-  mkdir -p "$BIN_DIR"
-  # Copy the Python script and make it directly executable (shebang uses /usr/bin/env python3)
-  install -m 0755 "$PY_SRC" "$TARGET"
-  echo "Installed (copy): $TARGET"
+  mkdir -p "$SHARE_DIR"
+  cp "$PY_SRC" "${SHARE_DIR}/${APP_NAME}.py"
+  normalize_lf "${SHARE_DIR}/${APP_NAME}.py"
+  make_launcher_pointing_to "${SHARE_DIR}/${APP_NAME}.py"
+  echo "Installed (copy): $TARGET -> ${SHARE_DIR}/${APP_NAME}.py"
 }
 
 install_symlink() {
-  mkdir -p "$BIN_DIR"
-  chmod +x "$PY_SRC"
-  ln -sfn "$(realpath "$PY_SRC")" "$TARGET"
-  echo "Installed (symlink -> $(realpath "$PY_SRC")): $TARGET"
+  local abs="$(realpath "$PY_SRC")"
+  make_launcher_pointing_to "$abs"
+  echo "Installed (launcher -> repo file): $TARGET -> $abs"
 }
 
 post_install() {
-  # Add ~/.local/bin to PATH for common shells
   ensure_path_export "${HOME}/.bashrc"
   ensure_path_export "${HOME}/.zshrc"
-
-  # Source if interactive; otherwise advise to open a new shell
-  if [ -n "${PS1-}" ]; then
-    if [ -f "${HOME}/.bashrc" ]; then . "${HOME}/.bashrc" || true; fi
-    if [ -f "${HOME}/.zshrc" ]; then . "${HOME}/.zshrc" || true; fi
-  fi
-
+  [ -n "${PS1-}" ] && { [ -f "${HOME}/.bashrc" ] && . "${HOME}/.bashrc"; [ -f "${HOME}/.zshrc" ] && . "${HOME}/.zshrc"; } || true
   echo
   echo "Verify:"
   echo "  which -a ${APP_NAME} || true"
@@ -65,36 +84,24 @@ post_install() {
 }
 
 main() {
-  # in-repo checks
   if [ ! -f "$PY_SRC" ]; then
     echo "Error: '${PY_SRC}' not found in current directory." >&2
     exit 1
   fi
 
   case "${1-}" in
-    --uninstall)
-      uninstall
-      exit 0
-      ;;
-    --symlink)
-      install_symlink
-      ;;
-    "" )
-      install_copy
-      ;;
-    * )
-      echo "Usage: $0 [--symlink|--uninstall]" >&2
-      exit 2
-      ;;
+    --uninstall) uninstall; exit 0 ;;
+    --symlink)   install_symlink ;;
+    "" )         install_copy ;;
+    * )          echo "Usage: $0 [--symlink|--uninstall]"; exit 2 ;;
   esac
 
   post_install
-
   echo
   echo "Notes:"
-  echo "  • Copy mode is self-contained; future repo changes won't affect the command."
-  echo "  • Symlink mode always uses this repo file; if you move/rename it, re-run with --symlink."
-  echo "  • Shebang uses '/usr/bin/env python3'. Ensure 'python3' exists (e.g., 'sudo apt install python3')."
+  echo "  • Launcher chooses interpreter: python3 → python."
+  echo "  • Copy mode keeps a stable copy in ~/.local/share/${APP_NAME}."
+  echo "  • Symlink mode points to your repo file; move/rename ⇒ re-run."
 }
 
 main "$@"
